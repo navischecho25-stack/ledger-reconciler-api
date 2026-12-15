@@ -1,97 +1,63 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.models.ledger import Account, Invoice, JournalEntry
+from app.models.ledger import Invoice
 from app.schemas.ledger import (
-    AccountCreate,
-    AccountOut,
+    AccountResponse,
+    CreditNoteCreate,
+    CreditNoteResponse,
     InvoiceCreate,
-    InvoiceOut,
-    JournalEntryOut,
-    PaymentReceiptOut,
-    PaymentWebhookIn,
+    InvoiceResponse,
+    PaymentWebhookRequest,
+    PaymentWebhookResponse,
+    TrialBalanceResponse,
 )
 from app.services.ledger_engine import (
+    create_invoice_and_accrue,
     get_trial_balance,
-    issue_invoice_with_accounting,
+    issue_credit_note,
     process_payment_webhook,
 )
 
-router = APIRouter(prefix="/ledger", tags=["Ledger & Reconciliation"])
+router = APIRouter(prefix="/ledger", tags=["Ledger & Billing"])
 
 
-@router.post("/accounts", response_model=AccountOut, status_code=status.HTTP_201_CREATED)
-def create_account(payload: AccountCreate, db: Session = Depends(get_db)):
-    exists = db.scalar(select(Account).where(Account.code == payload.code))
-    if exists:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"La cuenta '{payload.code}' ya está registrada.",
+@router.get("/accounts", response_model=list[AccountResponse])
+def list_accounts(db: Session = Depends(get_db)):
+    return db.scalars(select(AccountResponse.model_fields)).all() if False else db.execute(
+        select(__import__("app.models.ledger", fromlist=["Account"]).Account).order_by(
+            __import__("app.models.ledger", fromlist=["Account"]).Account.code
         )
-    account = Account(
-        code=payload.code,
-        name=payload.name,
-        account_type=payload.account_type,
-    )
-    db.add(account)
-    db.commit()
-    db.refresh(account)
-    return account
+    ).scalars().all()
 
 
-@router.get("/trial-balance")
-def read_trial_balance(db: Session = Depends(get_db)):
-    """Devuelve el Balance de Prueba y valida que Débitos Totales == Créditos Totales."""
-    accounts = get_trial_balance(db)
-    total_debits = sum(a["total_debit"] for a in accounts)
-    total_credits = sum(a["total_credit"] for a in accounts)
-    return {
-        "balanced": total_debits == total_credits,
-        "total_debits": total_debits,
-        "total_credits": total_credits,
-        "accounts": accounts,
-    }
-
-
-@router.post("/invoices", response_model=InvoiceOut, status_code=status.HTTP_201_CREATED)
+@router.post("/invoices", response_model=InvoiceResponse, status_code=status.HTTP_201_CREATED)
 def create_invoice(payload: InvoiceCreate, db: Session = Depends(get_db)):
-    """Emite una factura y genera automáticamente su asiento de causación."""
-    return issue_invoice_with_accounting(db, payload)
+    return create_invoice_and_accrue(db, payload)
 
 
-@router.get("/invoices", response_model=list[InvoiceOut])
-def list_invoices(db: Session = Depends(get_db)):
-    return list(db.scalars(select(Invoice).order_by(Invoice.id.desc())).all())
+@router.get("/invoices/{invoice_number}", response_model=InvoiceResponse)
+def get_invoice(invoice_number: str, db: Session = Depends(get_db)):
+    invoice = db.execute(
+        select(Invoice).where(Invoice.invoice_number == invoice_number)
+    ).scalar_one_or_none()
+    if not invoice:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Factura no encontrada")
+    return invoice
 
 
-@router.post("/webhooks/payments", response_model=PaymentReceiptOut)
-def receive_payment_webhook(payload: PaymentWebhookIn, db: Session = Depends(get_db)):
-    """
-    Endpoint idempotente para pasarelas de pago.
-    Si se envía la misma 'idempotency_key' varias veces, retorna el recibo original sin duplicar.
-    """
-    result = process_payment_webhook(db, payload)
-    event = result["event"]
-    return PaymentReceiptOut(
-        id=event.id,
-        idempotency_key=event.idempotency_key,
-        invoice_id=event.invoice_id,
-        journal_entry_id=event.journal_entry_id,
-        amount=event.amount,
-        gateway_reference=event.gateway_reference,
-        received_at=event.received_at,
-        idempotent_replay=result["idempotent_replay"],
-    )
+@router.post("/webhooks/payments", response_model=PaymentWebhookResponse)
+def receive_payment_webhook(payload: PaymentWebhookRequest, db: Session = Depends(get_db)):
+    return process_payment_webhook(db, payload)
 
 
-@router.get("/journal-entries", response_model=list[JournalEntryOut])
-def list_journal_entries(db: Session = Depends(get_db)):
-    """Lista todos los asientos contables inmutables con sus líneas débito/crédito."""
-    stmt = (
-        select(JournalEntry)
-        .options(selectinload(JournalEntry.lines))
-        .order_by(JournalEntry.id.desc())
-    )
-    return list(db.scalars(stmt).all())
+@router.post("/credit-notes", response_model=CreditNoteResponse, status_code=status.HTTP_201_CREATED)
+def create_credit_note(payload: CreditNoteCreate, db: Session = Depends(get_db)):
+    return issue_credit_note(db, payload)
+
+
+@router.get("/trial-balance", response_model=TrialBalanceResponse)
+def trial_balance(db: Session = Depends(get_db)):
+    return get_trial_balance(db)

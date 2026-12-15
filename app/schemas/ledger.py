@@ -1,92 +1,62 @@
 from datetime import datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from app.models.ledger import AccountType, InvoiceStatus
+from pydantic import BaseModel, Field, field_validator
+
+from app.models.ledger import AccountType, InvoiceStatus, NormalBalance
 
 
-# --- Cuentas Contables (PUC) ---
-class AccountCreate(BaseModel):
-    code: str = Field(..., min_length=2, max_length=20, examples=["111005"])
-    name: str = Field(..., min_length=3, max_length=120, examples=["Bancos Nacionales"])
-    account_type: AccountType
-
-
-class AccountOut(BaseModel):
+class AccountResponse(BaseModel):
     id: int
     code: str
     name: str
     account_type: AccountType
-    balance: Decimal = Decimal("0.00")
+    normal_balance: NormalBalance
+    is_active: bool
 
-    model_config = ConfigDict(from_attributes=True)
-
-
-# --- Asientos Contables ---
-class JournalLineCreate(BaseModel):
-    account_code: str
-    debit: Decimal = Field(default=Decimal("0.00"), ge=0, decimal_places=2)
-    credit: Decimal = Field(default=Decimal("0.00"), ge=0, decimal_places=2)
+    model_config = {"from_attributes": True}
 
 
-class JournalLineOut(BaseModel):
-    id: int
-    account_id: int
-    debit: Decimal
-    credit: Decimal
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class JournalEntryOut(BaseModel):
-    id: int
-    reference: str
-    description: str
-    posted_at: datetime
-    lines: list[JournalLineOut]
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-# --- Facturas ---
 class InvoiceCreate(BaseModel):
-    invoice_number: str = Field(..., min_length=3, max_length=40, examples=["FE-1001"])
-    customer_nit: str = Field(..., min_length=5, max_length=30, examples=["900123456-1"])
-    customer_name: str = Field(..., min_length=2, max_length=150, examples=["Comercializadora Sinú SAS"])
-    subtotal: Decimal = Field(..., gt=0, decimal_places=2)
-    tax_rate: Decimal = Field(default=Decimal("0.19"), ge=0, le=1)
+    invoice_number: str = Field(..., min_length=3, max_length=40)
+    customer_nit: str = Field(..., min_length=3, max_length=30)
+    customer_name: str = Field(..., min_length=2, max_length=160)
+    subtotal: Decimal = Field(..., gt=Decimal("0.00"), max_digits=14, decimal_places=2)
+    tax_rate: Decimal = Field(default=Decimal("0.19"), ge=Decimal("0.0000"), le=Decimal("1.0000"))
 
-    @field_validator("subtotal")
+    @field_validator("invoice_number", "customer_nit", "customer_name")
     @classmethod
-    def validate_positive(cls, v: Decimal) -> Decimal:
-        if v <= 0:
-            raise ValueError("El subtotal debe ser mayor a cero")
-        return v
+    def strip_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("El campo no puede estar vacío")
+        return cleaned
 
 
-class InvoiceOut(BaseModel):
+class InvoiceResponse(BaseModel):
     id: int
     invoice_number: str
     customer_nit: str
     customer_name: str
     subtotal: Decimal
+    tax_rate: Decimal
     tax_amount: Decimal
     total_amount: Decimal
-    paid_amount: Decimal
+    balance_due: Decimal
     status: InvoiceStatus
+    journal_entry_id: int | None
     created_at: datetime
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = {"from_attributes": True}
 
 
-# --- Pagos y Conciliación (Webhook Idempotente) ---
-class PaymentWebhookIn(BaseModel):
-    idempotency_key: str = Field(..., min_length=8, max_length=100, examples=["evt_wompi_99887766"])
-    invoice_number: str = Field(..., examples=["FE-1001"])
-    amount: Decimal = Field(..., gt=0, decimal_places=2)
-    gateway_reference: str = Field(..., min_length=3, max_length=100, examples=["TXN-2026-001"])
+class PaymentWebhookRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=4, max_length=120)
+    invoice_number: str = Field(..., min_length=3, max_length=40)
+    amount: Decimal = Field(..., gt=Decimal("0.00"), max_digits=14, decimal_places=2)
+    gateway_reference: str = Field(..., min_length=2, max_length=100)
 
 
-class PaymentReceiptOut(BaseModel):
+class PaymentWebhookResponse(BaseModel):
     id: int
     idempotency_key: str
     invoice_id: int
@@ -94,6 +64,42 @@ class PaymentReceiptOut(BaseModel):
     amount: Decimal
     gateway_reference: str
     received_at: datetime
-    idempotent_replay: bool = False
+    idempotent_replay: bool
 
-    model_config = ConfigDict(from_attributes=True)
+
+class CreditNoteCreate(BaseModel):
+    credit_note_number: str = Field(..., min_length=3, max_length=40)
+    invoice_number: str = Field(..., min_length=3, max_length=40)
+    amount: Decimal = Field(..., gt=Decimal("0.00"), max_digits=14, decimal_places=2)
+    reason: str = Field(..., min_length=4, max_length=255)
+
+
+class CreditNoteResponse(BaseModel):
+    id: int
+    credit_note_number: str
+    invoice_id: int
+    journal_entry_id: int
+    reason: str
+    subtotal_reversed: Decimal
+    tax_reversed: Decimal
+    amount: Decimal
+    invoice_status: InvoiceStatus
+    invoice_balance_due: Decimal
+    issued_at: datetime
+
+
+class TrialBalanceAccount(BaseModel):
+    id: int
+    code: str
+    name: str
+    account_type: AccountType
+    total_debit: Decimal
+    total_credit: Decimal
+    balance: Decimal
+
+
+class TrialBalanceResponse(BaseModel):
+    balanced: bool
+    total_debits: Decimal
+    total_credits: Decimal
+    accounts: list[TrialBalanceAccount]
